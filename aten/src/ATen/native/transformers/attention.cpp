@@ -731,7 +731,7 @@ Tensor scaled_dot_product_attention(
   // (same pattern as Convolution.cpp::batchify).
   const bool is_batched = query_.dim() == 4;
 
-  auto impl = [&](const Tensor& query_, const Tensor& key, const Tensor& value,
+  const auto impl = [&](const Tensor& query_, const Tensor& key, const Tensor& value,
                   std::optional<Tensor> attn_mask_) -> Tensor {
   // NB: This op is CompositeImplicitAutograd — autograd traces through the
   // implementation rather than using an explicit backward formula. We must

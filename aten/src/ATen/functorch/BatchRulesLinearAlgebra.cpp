@@ -801,17 +801,14 @@ threeOutputs _scaled_dot_product_flash_attention_backward_batch_rule(
       cum_seq_q, cum_seq_k, max_q.guard_int(__FILE__, __LINE__), max_k.guard_int(__FILE__, __LINE__),
       dropout_p, is_causal, philox_seed, philox_offset, scale);
 
-  std::optional<int64_t> res0_bdim = std::nullopt;
-  std::optional<int64_t> res1_bdim = std::nullopt;
-  std::optional<int64_t> res2_bdim = std::nullopt;
-  if (res0.defined()) { res0 = reshape_dim_outof(0, batch_size, res0); res0_bdim = 0; }
-  if (res1.defined()) { res1 = reshape_dim_outof(0, batch_size, res1); res1_bdim = 0; }
-  if (res2.defined()) { res2 = reshape_dim_outof(0, batch_size, res2); res2_bdim = 0; }
+  res0 = reshape_dim_outof(0, batch_size, res0);
+  res1 = reshape_dim_outof(0, batch_size, res1);
+  res2 = reshape_dim_outof(0, batch_size, res2);
 
   return std::make_tuple(
-    std::move(res0), res0_bdim,
-    std::move(res1), res1_bdim,
-    std::move(res2), res2_bdim
+    std::move(res0), 0,
+    std::move(res1), 0,
+    std::move(res2), 0
   );
 }
 
@@ -865,17 +862,14 @@ threeOutputs _scaled_dot_product_cudnn_attention_backward_batch_rule(
       cum_seq_q, cum_seq_k, max_q.guard_int(__FILE__, __LINE__), max_k.guard_int(__FILE__, __LINE__),
       dropout_p, is_causal, scale);
 
-  std::optional<int64_t> res0_bdim = std::nullopt;
-  std::optional<int64_t> res1_bdim = std::nullopt;
-  std::optional<int64_t> res2_bdim = std::nullopt;
-  if (res0.defined()) { res0 = reshape_dim_outof(0, batch_size, res0); res0_bdim = 0; }
-  if (res1.defined()) { res1 = reshape_dim_outof(0, batch_size, res1); res1_bdim = 0; }
-  if (res2.defined()) { res2 = reshape_dim_outof(0, batch_size, res2); res2_bdim = 0; }
+  res0 = reshape_dim_outof(0, batch_size, res0);
+  res1 = reshape_dim_outof(0, batch_size, res1);
+  res2 = reshape_dim_outof(0, batch_size, res2);
 
   return std::make_tuple(
-    std::move(res0), res0_bdim,
-    std::move(res1), res1_bdim,
-    std::move(res2), res2_bdim
+    std::move(res0), 0,
+    std::move(res1), 0,
+    std::move(res2), 0
   );
 }
 
