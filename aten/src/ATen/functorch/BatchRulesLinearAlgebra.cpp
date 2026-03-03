@@ -494,12 +494,9 @@ _scaled_dot_product_flash_attention_batch_rule(
   auto query_ = moveBatchDimToFront(query, query_bdim);
   auto key_ = moveBatchDimToFront(key, key_bdim);
   auto value_ = moveBatchDimToFront(value, value_bdim);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
 
   auto [res0, res1, res2, res3, res4, res5, res6, res7, res8] = at::_scaled_dot_product_flash_attention(
       query_, key_, value_, dropout_p, is_causal, return_debug_mask, scale);
@@ -549,29 +546,20 @@ _scaled_dot_product_flash_attention_quantized_batch_rule(
   auto query_ = moveBatchDimToFront(query, query_bdim);
   auto key_ = moveBatchDimToFront(key, key_bdim);
   auto value_ = moveBatchDimToFront(value, value_bdim);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
 
   // Handle descale tensors (shape: batch x num_heads_kv)
   std::optional<Tensor> q_descale_, k_descale_, v_descale_;
   if (q_descale.has_value() && q_descale->defined()) {
-    auto tmp = moveBatchDimToFront(*q_descale, q_descale_bdim);
-    tmp = ensure_has_bdim(tmp, q_descale_bdim.has_value(), batch_size);
-    q_descale_ = tmp.flatten(0, 1);
+    q_descale_ = ensure_has_bdim(moveBatchDimToFront(*q_descale, q_descale_bdim), q_descale_bdim.has_value(), batch_size).flatten(0, 1);
   }
   if (k_descale.has_value() && k_descale->defined()) {
-    auto tmp = moveBatchDimToFront(*k_descale, k_descale_bdim);
-    tmp = ensure_has_bdim(tmp, k_descale_bdim.has_value(), batch_size);
-    k_descale_ = tmp.flatten(0, 1);
+    k_descale_ = ensure_has_bdim(moveBatchDimToFront(*k_descale, k_descale_bdim), k_descale_bdim.has_value(), batch_size).flatten(0, 1);
   }
   if (v_descale.has_value() && v_descale->defined()) {
-    auto tmp = moveBatchDimToFront(*v_descale, v_descale_bdim);
-    tmp = ensure_has_bdim(tmp, v_descale_bdim.has_value(), batch_size);
-    v_descale_ = tmp.flatten(0, 1);
+    v_descale_ = ensure_has_bdim(moveBatchDimToFront(*v_descale, v_descale_bdim), v_descale_bdim.has_value(), batch_size).flatten(0, 1);
   }
 
   auto [res0, res1, res2, res3, res4, res5, res6, res7, res8] = at::_scaled_dot_product_flash_attention(
@@ -619,21 +607,16 @@ fourOutputs _scaled_dot_product_efficient_attention_batch_rule(
   auto query_ = moveBatchDimToFront(query, query_bdim);
   auto key_ = moveBatchDimToFront(key, key_bdim);
   auto value_ = moveBatchDimToFront(value, value_bdim);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
 
   std::optional<Tensor> attn_bias_;
   if (attn_bias.has_value() && attn_bias->defined()) {
     if (attn_bias_bdim.has_value()) {
       attn_bias_ = reshape_dim_into(*attn_bias_bdim, 0, attn_bias.value());
     } else {
-      auto tmp = ensure_has_bdim(attn_bias.value(), false, batch_size);
-      attn_bias_ = tmp.flatten(0, 1);
+      attn_bias_ = ensure_has_bdim(attn_bias.value(), false, batch_size).flatten(0, 1);
     }
   }
   auto [res0, res1, res2, res3] = at::_scaled_dot_product_efficient_attention(
@@ -667,12 +650,9 @@ _scaled_dot_product_cudnn_attention_batch_rule(
   auto query_ = moveBatchDimToFront(query, query_bdim);
   auto key_ = moveBatchDimToFront(key, key_bdim);
   auto value_ = moveBatchDimToFront(value, value_bdim);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
 
   // cuDNN broadcasts 2D/3D attn_bias internally; only expand+flatten 4D+
   std::optional<Tensor> attn_bias_;
@@ -680,8 +660,7 @@ _scaled_dot_product_cudnn_attention_batch_rule(
     if (attn_bias_bdim.has_value()) {
       attn_bias_ = reshape_dim_into(*attn_bias_bdim, 0, attn_bias.value());
     } else if (attn_bias->dim() >= 4) {
-      auto tmp = ensure_has_bdim(attn_bias.value(), false, batch_size);
-      attn_bias_ = tmp.flatten(0, 1);
+      attn_bias_ = ensure_has_bdim(attn_bias.value(), false, batch_size).flatten(0, 1);
     } else {
       attn_bias_ = attn_bias.value();
     }
@@ -742,27 +721,19 @@ fourOutputs _scaled_dot_product_efficient_attention_backward_batch_rule(
   auto out_ = moveBatchDimToFront(out, out_bdim);
   auto logsumexp_ = moveBatchDimToFront(logsumexp, logsumexp_bdim);
 
-  grad_out = ensure_has_bdim(grad_out, grad_out_bdim.has_value(), batch_size);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  out_ = ensure_has_bdim(out_, out_bdim.has_value(), batch_size);
-  logsumexp_ = ensure_has_bdim(logsumexp_, logsumexp_bdim.has_value(), batch_size);
-
-  grad_out = grad_out.flatten(0, 1);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
-  out_ = out_.flatten(0, 1);
-  logsumexp_ = logsumexp_.flatten(0, 1);
+  grad_out = ensure_has_bdim(grad_out, grad_out_bdim.has_value(), batch_size).flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
+  out_ = ensure_has_bdim(out_, out_bdim.has_value(), batch_size).flatten(0, 1);
+  logsumexp_ = ensure_has_bdim(logsumexp_, logsumexp_bdim.has_value(), batch_size).flatten(0, 1);
 
   Tensor attn_bias_ = attn_bias;
   if (attn_bias.defined()) {
     if (attn_bias_bdim.has_value()) {
       attn_bias_ = reshape_dim_into(*attn_bias_bdim, 0, attn_bias);
     } else {
-      attn_bias_ = ensure_has_bdim(attn_bias, false, batch_size);
-      attn_bias_ = attn_bias_.flatten(0, 1);
+      attn_bias_ = ensure_has_bdim(attn_bias, false, batch_size).flatten(0, 1);
     }
   }
 
@@ -818,19 +789,12 @@ threeOutputs _scaled_dot_product_flash_attention_backward_batch_rule(
   auto out_ = moveBatchDimToFront(out, out_bdim);
   auto logsumexp_ = moveBatchDimToFront(logsumexp, logsumexp_bdim);
 
-  grad_out_ = ensure_has_bdim(grad_out_, grad_out_bdim.has_value(), batch_size);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  out_ = ensure_has_bdim(out_, out_bdim.has_value(), batch_size);
-  logsumexp_ = ensure_has_bdim(logsumexp_, logsumexp_bdim.has_value(), batch_size);
-
-  grad_out_ = grad_out_.flatten(0, 1);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
-  out_ = out_.flatten(0, 1);
-  logsumexp_ = logsumexp_.flatten(0, 1);
+  grad_out_ = ensure_has_bdim(grad_out_, grad_out_bdim.has_value(), batch_size).flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
+  out_ = ensure_has_bdim(out_, out_bdim.has_value(), batch_size).flatten(0, 1);
+  logsumexp_ = ensure_has_bdim(logsumexp_, logsumexp_bdim.has_value(), batch_size).flatten(0, 1);
 
   auto [res0, res1, res2] = at::_scaled_dot_product_flash_attention_backward(
       grad_out_, query_, key_, value_, out_, logsumexp_,
@@ -878,19 +842,12 @@ threeOutputs _scaled_dot_product_cudnn_attention_backward_batch_rule(
   auto out_ = moveBatchDimToFront(out, out_bdim);
   auto logsumexp_ = moveBatchDimToFront(logsumexp, logsumexp_bdim);
 
-  grad_out_ = ensure_has_bdim(grad_out_, grad_out_bdim.has_value(), batch_size);
-  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size);
-  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size);
-  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size);
-  out_ = ensure_has_bdim(out_, out_bdim.has_value(), batch_size);
-  logsumexp_ = ensure_has_bdim(logsumexp_, logsumexp_bdim.has_value(), batch_size);
-
-  grad_out_ = grad_out_.flatten(0, 1);
-  query_ = query_.flatten(0, 1);
-  key_ = key_.flatten(0, 1);
-  value_ = value_.flatten(0, 1);
-  out_ = out_.flatten(0, 1);
-  logsumexp_ = logsumexp_.flatten(0, 1);
+  grad_out_ = ensure_has_bdim(grad_out_, grad_out_bdim.has_value(), batch_size).flatten(0, 1);
+  query_ = ensure_has_bdim(query_, query_bdim.has_value(), batch_size).flatten(0, 1);
+  key_ = ensure_has_bdim(key_, key_bdim.has_value(), batch_size).flatten(0, 1);
+  value_ = ensure_has_bdim(value_, value_bdim.has_value(), batch_size).flatten(0, 1);
+  out_ = ensure_has_bdim(out_, out_bdim.has_value(), batch_size).flatten(0, 1);
+  logsumexp_ = ensure_has_bdim(logsumexp_, logsumexp_bdim.has_value(), batch_size).flatten(0, 1);
 
   // cuDNN broadcasts 2D/3D attn_bias internally; only expand+flatten 4D+
   Tensor attn_bias_ = attn_bias;
@@ -898,8 +855,7 @@ threeOutputs _scaled_dot_product_cudnn_attention_backward_batch_rule(
     if (attn_bias_bdim.has_value()) {
       attn_bias_ = reshape_dim_into(*attn_bias_bdim, 0, attn_bias);
     } else if (attn_bias.dim() >= 4) {
-      attn_bias_ = ensure_has_bdim(attn_bias, false, batch_size);
-      attn_bias_ = attn_bias_.flatten(0, 1);
+      attn_bias_ = ensure_has_bdim(attn_bias, false, batch_size).flatten(0, 1);
     }
   }
 
