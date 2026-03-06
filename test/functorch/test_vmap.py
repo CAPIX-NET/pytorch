@@ -4153,14 +4153,28 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
             self.assertEqual(grads[1].shape, key.shape)
             self.assertEqual(grads[2].shape, value.shape)
 
-    @parametrize(
-        "backend",
-        [b for b in PLATFORM_SPECIFIC_SDPA if b != SDPBackend.MATH],
-    )
+            # Numerical accuracy: compare against manual per-sample loop
+            expected_grads = []
+            for i in range(B):
+                q_i = query_grad[i].detach().requires_grad_(True)
+                k_i = key_grad[i].detach().requires_grad_(True)
+                v_i = value_grad[i].detach().requires_grad_(True)
+                m_i = attn_mask[i]
+                out_i = F.scaled_dot_product_attention(
+                    q_i, k_i, v_i, attn_mask=m_i
+                ).sum()
+                out_i.backward()
+                expected_grads.append((q_i.grad, k_i.grad, v_i.grad))
+
+            for j in range(3):
+                expected = torch.stack([eg[j] for eg in expected_grads])
+                self.assertEqual(grads[j], expected, atol=1e-2, rtol=1e-2)
+
+    @parametrize("backend", PLATFORM_SPECIFIC_SDPA)
     def test_sdpa_unbatched_under_vmap(self, device, backend):
         """Test that unbatched (3D) SDPA input uses fused kernels under vmap."""
-        if device == "cpu":
-            raise unittest.SkipTest("This test is only for CUDA for now")
+        if device == "cpu" or backend == SDPBackend.MATH:
+            raise unittest.SkipTest("This test requires fused CUDA SDPA backends")
 
         backend_ctx = sdpa_kernel([backend])
         with backend_ctx:
@@ -4200,10 +4214,24 @@ class TestVmapBatchedGradient(Namespace.TestVmapBase):
             def f(q, k, v):
                 return F.scaled_dot_product_attention(q, k, v).sum()
 
-            grads = vmap(grad(f, argnums=(0, 1, 2)))(query, key, value)
+            with DisableVmapFallback():
+                grads = vmap(grad(f, argnums=(0, 1, 2)))(query, key, value)
             self.assertEqual(grads[0].shape, query.shape)
             self.assertEqual(grads[1].shape, key.shape)
             self.assertEqual(grads[2].shape, value.shape)
+
+            expected_grads = []
+            for i in range(B):
+                q_i = query[i].detach().requires_grad_(True)
+                k_i = key[i].detach().requires_grad_(True)
+                v_i = value[i].detach().requires_grad_(True)
+                out_i = F.scaled_dot_product_attention(q_i, k_i, v_i).sum()
+                out_i.backward()
+                expected_grads.append((q_i.grad, k_i.grad, v_i.grad))
+
+            for j in range(3):
+                expected = torch.stack([eg[j] for eg in expected_grads])
+                self.assertEqual(grads[j], expected, atol=1e-2, rtol=1e-2)
 
     @allowVmapFallbackUsage
     def test_inplace_view(self, device):
