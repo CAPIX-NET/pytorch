@@ -1,12 +1,15 @@
 # Owner(s): ["module: PrivateUse1"]
 
 import json
+import os
 import tempfile
 
 import torch
 import torch.nn as nn
+from torch._C._profiler import ProfilerState
+from torch.autograd import DeviceType
 from torch.autograd.profiler import profile as autograd_profile
-from torch.profiler import record_function
+from torch.profiler import ProfilerActivity, record_function
 from torch.testing._internal.common_utils import run_tests, skipIfTorchDynamo, TestCase
 
 
@@ -550,6 +553,158 @@ class TestProfilerPerformance(TestCase):
         events = prof.function_events
         self.assertGreater(len(events), 0)
         self.assertLess(elapsed, 60.0)  # Should complete within 1 minute
+
+
+class TestKinetoIntegration(TestCase):
+    """End-to-end integration tests for OpenReg Kineto profiler plugin.
+
+    Tests the full pipeline: torch.profiler.profile with ProfilerActivity.PrivateUse1
+    -> OpenReg IActivityProfiler -> kernel-level traces with CPU-device correlation.
+    """
+
+    def _export_and_load_trace(self, prof):
+        """Export Chrome trace to a temp file, load and return traceEvents."""
+        with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
+            trace_file = f.name
+        try:
+            prof.export_chrome_trace(trace_file)
+            with open(trace_file) as f:
+                return json.load(f)["traceEvents"]
+        finally:
+            os.remove(trace_file)
+
+    @skipIfTorchDynamo()
+    def test_basic_profiling_kernel_events(self):
+        """Kernel events appear for add/mul/matmul with PrivateUse1 activity."""
+        with torch.profiler.profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
+        ) as prof:
+            x = torch.randn(10, 10, device="openreg")
+            y = torch.randn(10, 10, device="openreg")
+            x + y
+            x * y
+            x @ y
+
+        events = prof.events()
+        device_events = [e for e in events if e.device_type == DeviceType.PrivateUse1]
+        self.assertGreater(len(device_events), 0, "No PrivateUse1 device events")
+
+        kernel_names = [e.name for e in device_events]
+        for op in ("add", "mul", "mm"):
+            self.assertTrue(
+                any(op in n for n in kernel_names),
+                f"No '{op}' kernel in {kernel_names}",
+            )
+
+    @skipIfTorchDynamo()
+    def test_registration_and_lifecycle(self):
+        """Profiler registration, session lifecycle, and multi-session reuse."""
+        self.assertIn(
+            ProfilerActivity.PrivateUse1, torch.profiler.supported_activities()
+        )
+
+        activities = [ProfilerActivity.CPU, ProfilerActivity.PrivateUse1]
+
+        def device_names(prof):
+            return {
+                e.name for e in prof.events() if e.device_type == DeviceType.PrivateUse1
+            }
+
+        # Two sessions with different ops to verify isolation
+        with torch.profiler.profile(activities=activities) as prof1:
+            x = torch.randn(10, 10, device="openreg")
+            x + x
+        with torch.profiler.profile(activities=activities) as prof2:
+            y = torch.randn(10, 10, device="openreg")
+            torch.abs(y)
+
+        names1, names2 = device_names(prof1), device_names(prof2)
+        self.assertTrue(any("add" in n for n in names1), f"Session 1: {names1}")
+        self.assertTrue(any("abs" in n for n in names2), f"Session 2: {names2}")
+        self.assertFalse(
+            any("abs" in n for n in names1), f"Leak in session 1: {names1}"
+        )
+        self.assertFalse(
+            any("add" in n for n in names2), f"Leak in session 2: {names2}"
+        )
+
+    @skipIfTorchDynamo()
+    def test_fallback_preserved(self):
+        """use_kineto=False still uses ProfilerStubs for device timing."""
+        with autograd_profile(
+            use_device="openreg", use_kineto=False, use_cpu=True
+        ) as prof:
+            x = torch.randn(10, 10, device="openreg")
+            y = torch.randn(10, 10, device="openreg")
+            x + y
+
+        events = prof.function_events
+        self.assertGreater(len(events), 0, "No events in fallback mode")
+
+        event_names = [e.name for e in events]
+        self.assertTrue(
+            any("aten::" in n for n in event_names),
+            f"No aten:: ops in fallback mode: {event_names}",
+        )
+        self.assertEqual(
+            prof.profiler_kind,
+            ProfilerState.KINETO_PRIVATEUSE1_FALLBACK,
+        )
+
+    @skipIfTorchDynamo()
+    def test_correlation_flow_ids(self):
+        """Flow IDs link device kernel events to CPU ops in Chrome trace."""
+        with torch.profiler.profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
+        ) as prof:
+            x = torch.randn(10, 10, device="openreg")
+            y = torch.randn(10, 10, device="openreg")
+            x + y
+            x * y
+
+        trace_events = self._export_and_load_trace(prof)
+
+        # Kernel events must carry correlation IDs
+        kernel_events = [e for e in trace_events if e.get("cat") == "kernel"]
+        self.assertGreater(len(kernel_events), 0, "No kernel events in trace")
+        for ke in kernel_events:
+            self.assertIn("correlation", ke.get("args", {}), ke.get("name"))
+
+        # ac2g flow events must have matched start/end pairs
+        flow_events = [
+            e
+            for e in trace_events
+            if e.get("ph") in ("s", "f") and e.get("cat") == "ac2g"
+        ]
+        self.assertGreater(len(flow_events), 0, "No ac2g flow events")
+        flow_starts = {e["id"] for e in flow_events if e["ph"] == "s"}
+        flow_ends = {e["id"] for e in flow_events if e["ph"] == "f"}
+        self.assertGreater(len(flow_starts & flow_ends), 0, "No matched flow pairs")
+
+    @skipIfTorchDynamo()
+    def test_device_resource_info_in_trace(self):
+        """Device/resource metadata produces correct trace viewer rows."""
+        with torch.profiler.profile(
+            activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1],
+        ) as prof:
+            x = torch.randn(10, 10, device="openreg")
+            x + x
+
+        trace_events = self._export_and_load_trace(prof)
+        metadata = [e for e in trace_events if e.get("ph") == "M"]
+
+        # Device process-name row should reference OpenReg
+        process_names = [
+            e
+            for e in metadata
+            if e.get("name") == "process_name"
+            and "OpenReg" in e.get("args", {}).get("name", "")
+        ]
+        self.assertGreater(len(process_names), 0, "No 'OpenReg' process_name in trace")
+
+        # Stream/resource thread-name rows should exist
+        thread_names = [e for e in metadata if e.get("name") == "thread_name"]
+        self.assertGreater(len(thread_names), 0, "No thread_name metadata in trace")
 
 
 if __name__ == "__main__":
