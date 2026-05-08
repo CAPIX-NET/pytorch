@@ -119,7 +119,15 @@ from .tensor import (
     TensorVariable,
     UnspecializedPythonVariable,
 )
-from .user_defined import UserDefinedObjectVariable, UserDefinedVariable
+from .user_defined import (
+    DefaultDictVariable,
+    UserDefinedDictVariable,
+    UserDefinedListVariable,
+    UserDefinedObjectVariable,
+    UserDefinedSetVariable,
+    UserDefinedTupleVariable,
+    UserDefinedVariable,
+)
 
 
 if TYPE_CHECKING:
@@ -128,6 +136,77 @@ if TYPE_CHECKING:
     from torch._dynamo.symbolic_convert import InstructionTranslator
 
 log = logging.getLogger(__name__)
+
+# Container VariableTracker types that support eager str/repr formatting in
+# f-strings. Used by call_str, call_repr, and call_default_format to decide
+# whether to eagerly evaluate container formatting at trace time.
+_CONTAINER_VT_TYPES = (
+    RangeVariable,
+    ListVariable,
+    TupleVariable,
+    ConstDictVariable,
+    DefaultDictVariable,
+    SetVariable,
+    FrozensetVariable,
+    OrderedSetClassVariable,
+    DictViewVariable,
+)
+
+# Subset of container types whose debug_repr() is used as a fallback when
+# as_python_constant() is unavailable and _materialize_format_value cannot
+# handle the content (e.g. containers holding non-constant elements).
+_DEBUG_REPR_VT_TYPES = (
+    RangeVariable,
+    ConstDictVariable,
+    DefaultDictVariable,
+    OrderedSetClassVariable,
+    DictViewVariable,
+)
+
+
+def _unwrap_user_defined_container(
+    arg: "VariableTracker",
+) -> "VariableTracker":
+    """Unwrap UserDefined{List,Tuple,Dict,Set}Variable to its inner VT.
+
+    If `arg` is a UserDefined* wrapper around a plain builtin container,
+    return the inner VariableTracker that Dynamo uses to track the contents.
+    Otherwise return `arg` unchanged.
+    """
+    base_vt = None
+    if isinstance(arg, UserDefinedListVariable) and type(arg.value) is list:
+        base_vt = arg._base_vt
+    elif isinstance(arg, UserDefinedTupleVariable) and type(arg.value) is tuple:
+        base_vt = arg._base_vt
+    elif isinstance(arg, UserDefinedDictVariable) and type(arg.value) in (
+        dict,
+        OrderedDict,
+    ):
+        base_vt = arg._base_vt
+    elif isinstance(arg, UserDefinedSetVariable) and type(arg.value) in (
+        set,
+        frozenset,
+    ):
+        base_vt = arg._base_vt
+    if base_vt is not None:
+        return base_vt
+    return arg
+
+
+def _has_default_format_user_repr(arg: "UserDefinedObjectVariable") -> bool:
+    """Check whether a UserDefinedObjectVariable uses default __format__ and
+    __str__ but provides a Python-level custom __repr__.  When all three
+    conditions hold, call_default_format can eagerly inline repr() to capture
+    the value at the correct point in the trace.
+    """
+    cls = type(arg.value)
+    if cls.__format__ is not object.__format__:
+        return False
+    if cls.__str__ is not object.__str__:
+        return False
+    if cls.__repr__ is object.__repr__:
+        return False
+    return not is_wrapper_or_member_descriptor(arg.value.__repr__)
 
 
 IN_PLACE_DESUGARING_MAP = {
@@ -1785,35 +1864,87 @@ class BuiltinVariable(BaseBuiltinVariable):
             repr_method = arg.value.__repr__
 
             if type(arg.value).__repr__ is object.__repr__:
-                # Default repr - build and trace it
                 fn_vt = VariableTracker.build(tx, repr_method)
                 return fn_vt.call_function(tx, [], {})
-            elif is_wrapper_or_member_descriptor(repr_method):
+            if is_wrapper_or_member_descriptor(repr_method):
                 unimplemented(
                     gb_type="Attempted to call repr() method implemented in C/C++",
                     context="",
                     explanation=f"{type(arg.value)} has a C/C++ based repr method. This is not supported.",
                     hints=["Write the repr method in Python"],
                 )
-            else:
-                bound_method = repr_method.__func__
-                fn_vt = VariableTracker.build(tx, bound_method)
-                return fn_vt.call_function(tx, [arg], {})
+            bound_method = repr_method.__func__
+            fn_vt = VariableTracker.build(tx, bound_method)
+            return fn_vt.call_function(tx, [arg], {})
+
         if isinstance(arg, variables.UserDefinedClassVariable):
             if type(arg.value).__repr__ is type.__repr__:
                 return VariableTracker.build(tx, repr(arg.value))
-        if isinstance(
-            arg,
-            (
-                RangeVariable,
-                ConstDictVariable,
-                variables.DefaultDictVariable,
-                OrderedSetClassVariable,
-                DictViewVariable,
-            ),
-        ):
+
+        if not isinstance(arg, _CONTAINER_VT_TYPES):
+            return None
+
+        try:
+            return VariableTracker.build(tx, repr(arg.as_python_constant()))
+        except NotImplementedError:
+            pass
+
+        if isinstance(arg, (ListVariable, TupleVariable, SizeVariable)):
+            try:
+                value = self._materialize_format_value(tx, arg)
+                return VariableTracker.build(tx, repr(value))
+            except NotImplementedError:
+                pass
+
+        if isinstance(arg, _DEBUG_REPR_VT_TYPES):
             return VariableTracker.build(tx, arg.debug_repr())
+
         return None
+
+    def _materialize_format_value(
+        self, tx: "InstructionTranslator", arg: VariableTracker
+    ) -> Any:
+        arg = arg.realize()
+
+        if arg.is_python_constant():
+            return arg.as_python_constant()
+        if isinstance(arg, UnspecializedPythonVariable):
+            if arg.raw_value is None:
+                raise NotImplementedError
+            return arg.raw_value
+        if isinstance(arg, SizeVariable):
+            return torch.Size(
+                [self._materialize_format_value(tx, item) for item in arg.items]
+            )
+        if isinstance(arg, ListVariable):
+            return [self._materialize_format_value(tx, item) for item in arg.items]
+        if isinstance(arg, TupleVariable):
+            return tuple(self._materialize_format_value(tx, item) for item in arg.items)
+        # Symbolic values must stay deferred so we preserve symbolic formatting
+        # and avoid forcing guards while tracing default f-string formatting.
+        if isinstance(arg, SymNodeVariable):
+            raise NotImplementedError
+        raise NotImplementedError
+
+    def _freeze_default_format_value(self, arg: VariableTracker) -> VariableTracker:
+        arg = _unwrap_user_defined_container(arg.realize())
+        if isinstance(arg, SizeVariable):
+            return SizeVariable(
+                [self._freeze_default_format_value(item) for item in arg.items],
+                source=None,
+            )
+        if isinstance(arg, ListVariable):
+            return ListVariable(
+                [self._freeze_default_format_value(item) for item in arg.items],
+                source=None,
+                mutation_type=ValueMutationNew(),
+            )
+        if isinstance(arg, TupleVariable):
+            return TupleVariable(
+                [self._freeze_default_format_value(item) for item in arg.items],
+                source=None,
+            )
+        return arg
 
     def call_str(
         self, tx: "InstructionTranslator", arg: VariableTracker
@@ -1833,6 +1964,17 @@ class BuiltinVariable(BaseBuiltinVariable):
         # Handle `str` on a user defined function or object
         if isinstance(arg, (variables.UserFunctionVariable)):
             return VariableTracker.build(tx, str(arg.fn))
+        elif isinstance(arg, _CONTAINER_VT_TYPES):
+            try:
+                return VariableTracker.build(tx, str(arg.as_python_constant()))
+            except NotImplementedError:
+                if isinstance(arg, (ListVariable, TupleVariable, SizeVariable)):
+                    try:
+                        value = self._materialize_format_value(tx, arg)
+                        return VariableTracker.build(tx, str(value))
+                    except NotImplementedError:
+                        pass
+                return None
         elif isinstance(arg, (variables.UserDefinedObjectVariable)):
             # Check if object has __str__ method
             if hasattr(arg.value, "__str__"):
@@ -1879,6 +2021,37 @@ class BuiltinVariable(BaseBuiltinVariable):
                 # Inline the user function
                 return user_func_variable.call_function(tx, [arg], {})
         return None
+
+    def call_default_format(
+        self, tx: "InstructionTranslator", arg: VariableTracker
+    ) -> VariableTracker | None:
+        # Overhead: this is only called for FORMAT_VALUE with default "{}" / "{:}"
+        # format specs, so it runs at most once per f-string interpolation slot.
+        # The eager str/repr calls below are O(container size) but replace work
+        # that StringFormatVariable.realize() would otherwise do at graph output,
+        # so total trace-time cost is unchanged — it just shifts earlier.
+        arg = _unwrap_user_defined_container(arg.realize())
+
+        if isinstance(arg, _CONTAINER_VT_TYPES):
+            eager_value = self.call_str(tx, arg)
+            if eager_value is not None:
+                return eager_value
+            if isinstance(arg, (ListVariable, TupleVariable, SizeVariable)):
+                # Freeze the current container VT so deferred formatting
+                # doesn't observe later mutations on the source-backed object.
+                return variables.StringFormatVariable.create(
+                    "{}",
+                    [self._freeze_default_format_value(arg)],
+                    {},
+                )
+            return None
+
+        if not isinstance(arg, variables.UserDefinedObjectVariable):
+            return None
+
+        if not _has_default_format_user_repr(arg):
+            return None
+        return self.call_repr(tx, arg)
 
     def _call_min_max(
         self, tx: "InstructionTranslator", *args: VariableTracker
@@ -2825,6 +2998,10 @@ class BuiltinVariable(BaseBuiltinVariable):
     ) -> VariableTracker:
         format_string = _format_string.as_python_constant()
         format_string = str(format_string)
+        if format_string in ("{}", "{:}") and len(args) == 1 and not kwargs:
+            eager_value = self.call_default_format(tx, args[0])
+            if eager_value is not None:
+                return eager_value
         return StringFormatVariable.create(format_string, args, kwargs)
 
     def call_id(
