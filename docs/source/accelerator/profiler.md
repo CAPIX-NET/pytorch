@@ -12,15 +12,15 @@ There are two primary integration paths for accelerators:
 
 2. Kineto `IActivityProfiler` plugin:
     - Registers a full activity profiler with Kineto via `REGISTER_PRIVATEUSE1_PROFILER`.
-    - Produces device-side kernel events with correlation IDs, flow links, and Chrome/Perfetto trace compatibility.
-    - Requires Kineto headers at build time (`USE_KINETO`).
+    - Wires Kineto sessions and correlation-ID plumbing; vendors extend this to emit kernel events, flow links, and Chrome/Perfetto trace compatibility.
+    - Requires Kineto at backend build time (`kineto_LIBRARY` from `find_package(Torch)`, guarded by `USE_KINETO`).
 
 | Path | Python API | Profiler State | What it provides |
 | ---- | ---------- | -------------- | ---------------- |
-| Legacy (1) | `autograd_profile(use_device="openreg")` | `KINETO_PRIVATEUSE1_FALLBACK` | Operator-level timing via device events |
-| Kineto plugin (2) | `profile(activities=[ProfilerActivity.PrivateUse1])` | `KINETO_PRIVATEUSE1` | Kernel-level tracing with correlation and flow links |
+| Legacy (1) | `autograd_profile(use_device="openreg")` (default `use_kineto=False`) | `KINETO_PRIVATEUSE1_FALLBACK` | Operator-level timing via `ProfilerStubs` device events |
+| Kineto plugin (2) | `profile(activities=[ProfilerActivity.CPU, ProfilerActivity.PrivateUse1])` | `KINETO_PRIVATEUSE1` | Kineto session + correlation-ID plumbing; vendors add kernel events and flow links |
 
-Both paths coexist in the same build. No changes to PyTorch core or Kineto are required.
+Both paths can coexist when the backend extension is built with Kineto available (`kineto_LIBRARY` from `find_package(Torch)`). The legacy stubs path always works; the Kineto plugin path requires `USE_KINETO` at backend build time. PyTorch core already exposes `REGISTER_PRIVATEUSE1_PROFILER`; vendors implement and register their `IActivityProfiler` in the backend extension.
 
 ## Design
 
@@ -45,7 +45,7 @@ This layering keeps PyTorch device-agnostic: Python brokers the session, `Profil
 
 Here we use OpenReg (Open Registration) to illustrate the minimal set of hooks a `PrivateUse1` accelerator needs to expose so the profiler can attribute ATen ops, `record_function` ranges, and user code to device activity. OpenReg keeps upstream code untouched by translating profiler requests into its runtime calls, mirroring what a production accelerator would implement inside an out-of-tree extension.
 
-OpenReg currently relies on the legacy profiler (`torch.autograd.profiler.profile`) interface rather than the modern one (`torch.profiler.profile`) because the latter enforces `use_kineto=True`.
+OpenReg supports both paths: the legacy autograd profiler (`use_kineto=False`, the default) for operator-level timing via stubs, and the modern `torch.profiler.profile` API (`use_kineto=True`) for the Kineto plugin path described below.
 
 ### Profiler stubs (C++)
 
@@ -97,24 +97,29 @@ The plugin path has two layers: a **device library** component (the CUPTI analog
 
 ### Device library: correlation tracking
 
-The device library provides `OpenRegTracer` (`third_party/openreg/csrc/OpenRegTracer.h/.cpp`) — a singleton with two responsibilities: a thread-local correlation-ID stack, and an atomic `enable()`/`disable()` flag that the profiler session uses to control the recording window. 
+The device library provides `openreg::profiler::OpenRegTracer` (`third_party/openreg/csrc/tracer.h/.cpp`) — a singleton with a thread-local correlation-ID stack and an atomic enable/disable flag that the profiler session uses to control the recording window.
 
-Kineto pushes/pops correlation IDs through the session; the tracer maintains the stack so that device activities can be linked back to CPU-side ops. A real vendor's equivalent would be their device tracing SDK (e.g., CUPTI for CUDA).
+Kineto pushes/pops correlation IDs through the session. The session calls C-style activity APIs in `openreg.h` (mirroring CUPTI):
+
+* `orActivityEnableTracing()` / `orActivityDisableTracing()` — control the recording window
+* `orActivityPushExternalCorrelationId()` / `orActivityPopExternalCorrelationId()` — maintain the correlation stack
+
+A real vendor's equivalent would be their device tracing SDK (e.g., CUPTI for CUDA).
 
 ### PyTorch integration: IActivityProfiler and IActivityProfilerSession
 
-Implement the two Kineto interfaces from `third_party/kineto/libkineto/include/IActivityProfiler.h`. These live in `csrc/profiler/` — the PyTorch integration layer.
+Implement the two Kineto interfaces from `third_party/kineto/libkineto/include/IActivityProfiler.h`. In OpenReg, these live in `torch_openreg/csrc/profiler/` — the backend extension integration layer.
 
 * **`IActivityProfiler`** — stateless factory. `configure()` creates and returns a session.
-* **`IActivityProfilerSession`** — per-trace session. `start()`/`stop()` manage the profiling window; `processTrace()` generates `GenericTraceActivity` objects with timestamps (µs), correlation IDs, and flow links (`flow.id = correlationId`, `flow.type = kLinkAsyncCpuGpu`, `flow.start = 0`); `getTraceBuffer()` returns the buffer to Kineto.
+* **`IActivityProfilerSession`** — per-trace session. `start()`/`stop()` manage the profiling window and toggle activity tracing; `processTrace()` converts device records into Kineto activities with timestamps (µs), correlation IDs, and flow links (`flow.id = correlationId`, `flow.type = kLinkAsyncCpuGpu`, `flow.start = 0`); `getTraceBuffer()` returns the buffer to Kineto.
 
-For the OpenReg reference (a stub implementation), the session generates synthetic device activities rather than consuming real device traces. A real vendor's session would instead flush records from their device tracing SDK and convert them to Kineto activities.
+For the OpenReg reference stub, the session wires lifecycle and correlation forwarding only. Vendors replace the stub bodies to flush records from their device tracing SDK, emit `GenericTraceActivity` kernel events, and populate flow links.
 
 ### Registration and build
 
 Register with one line: `REGISTER_PRIVATEUSE1_PROFILER(OpenRegActivityProfiler)`. The macro (defined in `torch/csrc/profiler/standalone/privateuse1_profiler.h`) creates a static registration object that forwards a factory to Kineto at profiler init time.
 
-For build integration, `find_package(Torch)` automatically discovers `libkineto.a` and exposes Kineto headers via `torch_cpu`. Link against `torch_cpu_library` and guard Kineto-dependent code with `#ifdef USE_KINETO`.
+For build integration, `find_package(Torch)` sets `kineto_LIBRARY` via `TorchConfig.cmake`. When Kineto is available, create an imported `kineto` CMake target, link `torch_openreg` against `kineto` and `torch_cpu_library`, and guard Kineto-dependent code with `#ifdef USE_KINETO`. If Kineto is not found, the plugin compiles as a no-op and only the legacy stubs path is available.
 
 ### Usage
 
