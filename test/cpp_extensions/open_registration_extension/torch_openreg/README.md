@@ -35,6 +35,11 @@ torch_openreg/
 │   │   ├── OpenRegExtra.cpp
 │   │   └── OpenRegMinimal.cpp
 │   ├── CMakeLists.txt
+│   ├── profiler
+│   │   ├── OpenRegActivityProfiler.h/.cpp
+│   │   ├── OpenRegActivityProfilerSession.h/.cpp
+│   │   └── stubs
+│   │       └── openreg.cpp
 │   └── runtime
 │       ├── OpenRegDeviceAllocator.cpp
 │       ├── OpenRegDeviceAllocator.h
@@ -181,6 +186,13 @@ print(f"Device of z: {z.device}")
 ## Documentation
 
 Please refer to [this](https://docs.pytorch.org/docs/main/accelerator/index.html) for a series of documents on integrating new accelerators into PyTorch, which will be kept in sync with the `OpenReg` codebase as well.
+
+### Profiler Integration
+
+- **Fallback (operator-level)**: `ProfilerStubs` registration provides operator-level timing via `autograd_profile(use_device="openreg")`. See `csrc/profiler/stubs/openreg.cpp`.
+- **Full (kernel-level)**: `IActivityProfiler` plugin provides device-side kernel events via `torch.profiler.profile(activities=[ProfilerActivity.PrivateUse1])`. See `csrc/profiler/OpenRegActivityProfiler.cpp`.
+
+For the full integration guide, see the [Profiler Integration](https://docs.pytorch.org/docs/main/accelerator/profiler.html) documentation.
 
 ## Future Plans
 
