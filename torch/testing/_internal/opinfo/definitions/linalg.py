@@ -1603,15 +1603,6 @@ op_db: list[OpInfo] = [
             ),
             # Exception: The operator 'aten::linalg_lstsq.out' is not currently implemented for the MPS device
             DecorateInfo(unittest.expectedFailure, "TestCommon", device_type="mps"),
-            # see https://github.com/pytorch/pytorch/issues/177249
-            DecorateInfo(
-                unittest.expectedFailure,
-                "TestJit",
-                "test_variant_consistency_jit",
-                device_type="cpu",
-                dtypes=[torch.complex64],
-                active_if=IS_LINUX and IS_ARM64 and not IS_CPU_CAPABILITY_SVE256,
-            ),
         ),
     ),
     OpInfo(
