@@ -208,9 +208,14 @@ size_t AcceleratorAllocatorConfig::parseRoundUpPower2Divisions(
         tokenizer.checkToken(++i, ",");
       }
     }
-    TORCH_INTERNAL_ASSERT(
+    TORCH_CHECK_VALUE(
         i < tokenizer.size(),
-        "Expected closing bracket ']' in ConfigTokenizer but reached end of config");
+        "Error parsing the allocator config: expected a closing ']' for a "
+        "list value but reached the end of the configuration string. "
+        "It is set via PYTORCH_ALLOC_CONF (or PYTORCH_CUDA_ALLOC_CONF / "
+        "PYTORCH_HIP_ALLOC_CONF). The configuration string was '",
+        tokenizer.config_string(),
+        "'.");
   } else { // Keep this for backwards compatibility
     size_t value = tokenizer.toSizeT(i);
     TORCH_CHECK_VALUE(
