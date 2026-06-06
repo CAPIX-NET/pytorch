@@ -443,6 +443,7 @@ class FunctionalTensorMode(TorchDispatchMode):
 
         if _get_prev_mode() is None:
             self.enter_stack.append(True)
+            self._inference_mode_on_entry = torch.is_inference_mode_enabled()
             return super().__enter__()
         else:
             self.enter_stack.append(False)
@@ -471,6 +472,29 @@ class FunctionalTensorMode(TorchDispatchMode):
         if _has_unrecognized_tensor_types(types):
             return NotImplemented
 
+        # C++ functionalization cannot operate on inference tensors because
+        # they lack a version counter.  When inference_mode() is used inside
+        # the user's forward (entered via _enter_inference_mode nodes in the
+        # graph), we must temporarily exit it so tensors created during
+        # functionalization are normal tensors.  However, if inference mode
+        # was already active when FunctionalTensorMode was entered (i.e. the
+        # caller wrapped compilation in inference_mode), we must NOT exit it
+        _inference_mode_ctx = None
+        if torch.is_inference_mode_enabled() and not self._inference_mode_on_entry:
+            _inference_mode_ctx = torch.autograd.grad_mode._enter_inference_mode(False)
+        try:
+            return self._torch_dispatch_impl(func, types, args, kwargs)
+        finally:
+            if _inference_mode_ctx is not None:
+                torch.autograd.grad_mode._exit_inference_mode(_inference_mode_ctx)
+
+    def _torch_dispatch_impl(
+        self,
+        func: OpOverload,
+        types: Sequence[type],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
         if (
             func not in FunctionalTensor.metadata_fns
             and self._can_decompose(func, args, kwargs)
