@@ -715,6 +715,7 @@ def convolution(
             groups=groups,
             n_spatial_dimensions=ndim,
         )
+
     node, _ = autotune_select_algorithm("convolution", choices, args, layout)
     return node
 
@@ -1131,26 +1132,33 @@ def convolution_backward_lowering(
                 # TODO: backward input 3D
 
     # Fallback when no TRITON choices available, i.e., ndim != 2, backend config = ATEN,...
+    # The ext_kn_aten_dw/dx wrappers use torch.channels_last checks that only
+    # work for 4D tensors (2D convolutions). For conv1d, conv3d, transposed,
+    # and other unsupported configurations we must use the fallback_handler
+    # which calls aten.convolution_backward.default directly.
     if not has_triton_dx_choices and not has_triton_dw_choices:
-        return aten_convolution_backward_fallback(
-            grad_out,
-            input,
-            weight,
-            bias_sizes,
-            stride,
-            padding,
-            dilation,
-            transposed,
-            output_padding,
-            groups,
-            output_mask,
+        # We should only fallback if ATEN is a valid backend!
+        allow_fallback = (
+            torch._inductor.utils._use_conv_bwd_weight_autotune_backend("ATEN")
+            or torch._inductor.utils._use_conv_bwd_input_autotune_backend("ATEN")
         )
+        if allow_fallback:
+            return aten_convolution_backward_fallback(
+                grad_out,
+                input,
+                weight,
+                bias_sizes,
+                stride,
+                padding,
+                dilation,
+                transposed,
+                output_padding,
+                groups,
+                output_mask,
+            )
 
     if output_mask[1]:
-        if (
-            torch._inductor.utils._use_conv_bwd_weight_autotune_backend("ATEN")
-            or not has_triton_dw_choices
-        ):
+        if torch._inductor.utils._use_conv_bwd_weight_autotune_backend("ATEN"):
             choices_dw.append(
                 ext_kn_aten_dw.bind(
                     input_nodes=args_w,
@@ -1181,10 +1189,7 @@ def convolution_backward_lowering(
         )
 
     if output_mask[0]:
-        if (
-            torch._inductor.utils._use_conv_bwd_input_autotune_backend("ATEN")
-            or not has_triton_dx_choices
-        ):
+        if torch._inductor.utils._use_conv_bwd_input_autotune_backend("ATEN"):
             choices_dx.append(
                 ext_kn_aten_dx.bind(
                     input_nodes=args_x,
