@@ -12,7 +12,7 @@ on:
         required: true
         type: string
       signal_pattern:
-        description: "JSON object with signal metadata, failed partition (with job links/log URLs), and successful partition (baseline)"
+        description: "JSON object with signal metadata and a commits[] array (each labeled failed/unknown/successful/prior, with events[] carrying job links, log URLs, and per-test outcome rows for TEST signals)"
         required: true
         type: string
 
@@ -68,46 +68,43 @@ jobs:
             ```
 
             The signal pattern contains:
-            - `signal_key`: the test or job name that defines this signal
-            - `signal_source`: "test" (individual test) or "job" (whole job)
-            - `workflow_name`: the CI workflow where this signal lives
-            - `failed_partition`: commits where this signal FAILS (newest first, suspect commit marked with `is_suspect: true`). Each has job links and log URLs.
-            - `successful_partition`: baseline commits where this signal was GREEN (most recent first). These prove the signal was passing before the suspect commit.
+            - `signal_key`: the **authoritative** identifier of the specific failure on this signal (test path or job name). Treat it as ground truth — every event in the failed partition is a job that exhibits this exact failure. You do NOT need to re-derive which test/job failed from logs; signal extraction has already done so.
+            - `signal_source`: `"test"` (individual test) or `"job"` (whole job).
+            - `workflow_name`: the CI workflow where this signal lives.
+            - `commits[]`: an array of commits with a `partition` label and an `events[]` array of CI observations. Partition labels:
+              - `"failed"` — commits where this signal FAILS, at or after the suspect commit (newest first). The suspect commit is marked with `is_suspect: true`.
+              - `"successful"` — baseline commits where this signal was GREEN before the suspect commit. These prove the signal was passing.
+              - `"unknown"` — commits between failed and successful with no resolved events (pending or missing data).
+              - `"prior"` — older commits before the successful baseline. The signal may have been fixed and then failed again here; do not assume causation from prior failures.
+            - `events[].status`: `"failure"` / `"success"` / `"pending"`. Each event also includes `job_id`, `wf_run_id`, `run_attempt`, `started_at`, and (when `job_id` is set) `url` and `log_url`.
+            - `events[].test_failures` (TEST signals only, when available): a list of `{file, classname, name, failure_runs, success_runs}` rows from `tests.all_test_runs`, attached to the event by `job_id`. These land in ClickHouse **before** the parent `workflow_job` reaches `completed`, so they are usable evidence even when the event's `status` is `"pending"` or its `log_url` is empty.
 
-            The partition is ground truth from CI data. The signal transitioned from SUCCESS to FAILURE at the suspect commit. Your job is to determine whether the CODE CHANGE caused the transition, or whether it's coincidence (upstream dependency change, flaky environment, infra issue).
+            The signal extraction is ground truth: the signal transitioned from SUCCESS to FAILURE at the suspect commit. Your job is to determine whether the CODE CHANGE caused the transition, or whether it's coincidence (upstream dependency change, flaky environment, infra issue).
+
+            ## Reasoning principles
+
+            Two principles dominate the failure modes of this advisor. Apply them to every verdict.
+
+            *Dual-purpose context.* This advisor runs in two modes — trunk autorevert dispatch and PR-time review. The evidence rules below apply identically in both modes; references to autorevert dispatch, peer commits, the `failed` partition, and signal suppression describe the trunk consequence, not a different reasoning standard.
+
+            **Principle 1 — Mid-flight state is normal; absence of completed evidence is not evidence of failure.** This advisor is dispatched the moment a `failure` is observed on the suspect commit. At that moment, peer commits' jobs for the same signal are typically still running and appear as `events[].status = "pending"`. A `pending` event means *"this job has not finished yet"* — nothing more. It is NOT evidence of failure, NOT evidence of flake, NOT evidence of a stuck/hanging/infra-broken job. The `failed` partition will often be mostly pending; this is expected. Empty `log_url` on a pending event is the ABSENCE of evidence, not evidence of absence. Only events with `status: "failure"` / `status: "success"` (and `events[].test_failures` rows, which land in ClickHouse before `workflow_job` reaches `completed`) carry diagnostic signal. When completed status/log evidence is scarce *and* `test_failures` rows plus code tracing do not establish causality, the correct verdict is `unsure` — never `garbage` from pending-only data, and never described as "stuck" or "hanging".
+
+            **Principle 2 — Causal-chain identifier matches must be structural.** When your reasoning rests on matching one identifier against another — `signal_key` against a marker file under `test/dynamo_expected_failures/<...>`, a failing test against an `expected_failures`/`expected_skips` table entry, a method name against an `@xfail`/`@skip` decorator, or any similar artifact — the match must be STRUCTURAL: full module + class + method (or full namespaced identifier), not bare leaf name. Bare-name overlap across class/module boundaries is coincidence, not evidence. Example: `TestMisc.test_foo` (marker) and `test_linalg.py::TestLinalg.test_foo` (failing test) are different tests despite the shared method name. If the structural identifier does not match, reject *that identifier-based chain*; consider `revert` only if a separate, structurally valid causal chain remains. Otherwise prefer `not_related` over `revert`.
 
             ## Investigation Steps
 
-            1. **Read the suspect commit diff.** Run `git show ${{ inputs.suspect_commit }}` to understand what code changed. Read the modified files to understand the broader context around the changes.
+            1. **Read the suspect commit diff.** `git show ${{ inputs.suspect_commit }}` and read the modified files for context.
+            2. **Analyze the PR.** `gh pr view ${{ inputs.pr_number }} --repo pytorch/pytorch --json title,body,files` to understand intent.
+            3. **Investigate completed failed evidence.** For each event with `status: "failure"` in the failed partition: fetch `log_url`, identify the failing test/build step, read the test source. For TEST signals, also inspect `events[].test_failures` (usable even on pending events per Principle 1). Skip pending events ONLY for job-outcome/status inference — still read their `events[].test_failures` rows for test identity and failure details.
+            4. **Trace the causal chain.** Imports, call paths, class hierarchies, runtime dispatch, indirect dependencies (utility changes can break tests through several layers), runtime behavior (tensor ops, kernel dispatch, autograd, compile paths). Check whether the error / stack trace references the changed code, even indirectly. When the chain rests on an artifact identifier, apply Principle 2.
+            5. **Check for alternative explanations.** Known flaky test (skip/xfail decorators, recent similar failures elsewhere). Infra (OOM, timeout, network, GPU driver). Concurrent commit (timestamps + other recent merges). Signal unreliability (persistent timeouts, environment-dependent flakes, resource exhaustion not caused by any code change).
+            6. **Render your verdict.**
+               - `revert` — plausible causal chain (direct or indirect, but structurally traceable) from the code change to the failure. Confidence reflects how direct and clear the chain is. (Subject to Principle 2: name-only chains do not qualify.)
+               - `not_related` — no plausible causal chain after thorough investigation; the failure has a clear alternative explanation.
+               - `unsure` — investigation is inconclusive. Also the default when completed evidence is scarce per Principle 1.
+               - `garbage` — the signal itself is unreliable; suppress for ~2 hours. Use ONLY with concrete infra evidence in a COMPLETED job's log: HTTP error codes from dependency mirrors, ECR/docker pull failures with specific messages, runner pool exhaustion, GPU driver crash signatures, OOM kills in dmesg. Per Principle 1, NEVER `garbage` based on pending events or empty pending logs.
 
-            2. **Analyze the PR.** Fetch the PR description and understand the intent of the change: `gh pr view ${{ inputs.pr_number }} --repo pytorch/pytorch --json title,body,files`
-
-            3. **Investigate the failed jobs.** For each job in the failed_partition:
-               - Fetch the job logs from the log_url to find error messages, stack traces, and assertion failures
-               - Identify the specific test(s) or build step(s) that failed
-               - Read the relevant test source code in this checkout to understand what the test exercises
-
-            4. **Trace the causal chain.** This is the critical step. Do NOT take shortcuts:
-               - Trace imports, function calls, class hierarchies, and runtime dispatch paths from the changed code to the failing tests
-               - Consider indirect dependencies: a change to a utility function may break tests through several layers of abstraction
-               - Consider runtime behavior: changes to tensor operations, kernel dispatch, autograd behavior, or compilation paths can have non-obvious downstream effects
-               - Check if the error message or stack trace references any of the changed code, even indirectly
-
-            5. **Check for alternative explanations:**
-               - Is this a known flaky test? (Look for skip/xfail decorators, recent similar failures on other commits)
-               - Is this an infrastructure issue? (OOM, timeout, network error, GPU driver issue)
-               - Did a different concurrent commit plausibly cause this? (Check the commit timestamp and other recent merges)
-               - Is this signal fundamentally unreliable? (Persistent timeouts, environment-dependent flakes, resource exhaustion not caused by any code change)
-
-            6. **Render your verdict:**
-               - `revert` — You found a plausible causal chain from the code change to the failure. Confidence should reflect how direct and clear the chain is.
-               - `not_related` — After thorough investigation, there is no plausible causal chain. The failure has a clear alternative explanation.
-               - `unsure` — The investigation is inconclusive. There may be a connection but you cannot confirm it with sufficient confidence.
-               - `garbage` — The signal itself is unreliable and should be temporarily suppressed. Use this when the failure is clearly not caused by ANY code change: persistent infra flakes (runner timeouts, network errors, GPU driver crashes), environment issues (disk full, dependency mirror outage), or tests so flaky that the signal has no diagnostic value. This tells autorevert to ignore this signal for ~2 hours.
-
-            When in doubt between `unsure` and `not_related`, prefer `unsure`. A false `not_related` verdict is more costly than an `unsure` (which just lets autorevert continue its normal restart-to-confirm flow).
-
-            Use `garbage` only when the failure clearly has nothing to do with any code change — it's a statement about the signal quality, not about the suspect commit.
+            When in doubt between `unsure` and `not_related`, prefer `unsure`. When in doubt between `garbage` and `unsure`, prefer `unsure`. A false `not_related` can prematurely dismiss a real regression; an `unsure` just lets autorevert continue its normal restart-to-confirm flow. A false `garbage` suppresses the signal for ~2h and may delay a legitimate revert. A false `revert` from a name-only chain costs reverting a clean PR.
 
             IMPORTANT: Be thorough. Read actual code. Trace actual call paths. Do not guess based on file names alone.
 
