@@ -2571,6 +2571,40 @@ class TestTensorCreation(TestCase):
         d = torch.arange(-4.0, 4.0, 0.01, dtype=torch.float32, device=device)
         self.assertEqual(d.shape[0], 800)
 
+    def test_arange_int64_fractional(self, device):
+        self.assertEqual(
+            torch.arange(0, 0.5, 1, dtype=torch.int64, device=device),
+            torch.tensor([0], dtype=torch.int64, device=device))
+        self.assertEqual(
+            torch.arange(0, 1.5, 1, dtype=torch.int64, device=device),
+            torch.tensor([0, 1], dtype=torch.int64, device=device))
+
+        for end in [0.5, 1.5, 2.7, 3.0]:
+            i64 = torch.arange(0, end, 1, dtype=torch.int64, device=device)
+            i32 = torch.arange(0, end, 1, dtype=torch.int32, device=device)
+            self.assertEqual(i64.numel(), i32.numel())
+
+        self.assertEqual(
+            torch.arange(0, 5, 2, dtype=torch.int64, device=device),
+            torch.tensor([0, 2, 4], dtype=torch.int64, device=device))
+
+        self.assertEqual(
+            torch.arange(0, 5.0, 1, dtype=torch.int64, device=device),
+            torch.tensor([0, 1, 2, 3, 4], dtype=torch.int64, device=device))
+
+        i64 = torch.arange(0, 64, 0.5, dtype=torch.int64, device=device)
+        i32 = torch.arange(0, 64, 0.5, dtype=torch.int32, device=device)
+        self.assertEqual(i64.numel(), i32.numel())
+
+    @onlyCPU
+    def test_arange_int64_fractional_compile(self, device):
+        @torch.compile(fullgraph=True, backend="eager")
+        def f(end):
+            return torch.arange(0, end, 1, dtype=torch.int64)
+
+        self.assertEqual(f(0.5), torch.tensor([0], dtype=torch.int64))
+        self.assertEqual(f(1.5), torch.tensor([0, 1], dtype=torch.int64))
+
     # TODO: this test should be updated
     @onlyCPU
     def test_arange_inference(self, device):
