@@ -251,6 +251,7 @@ pip install --group dev
 **On Linux**
 
 ```bash
+# If on ARM, you will not be able to install these packages; instead, it is sufficient to have [openblas installed](http://www.openmathlib.org/OpenBLAS/docs/install/), `cmake/Modules/FindOpenBLAS.cmake` will deal with the rest
 pip install mkl-static mkl-include
 # CUDA only: Add LAPACK support for the GPU if needed
 # magma installation: run with active conda environment. specify CUDA version to install
