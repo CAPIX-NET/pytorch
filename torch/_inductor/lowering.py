@@ -1813,6 +1813,12 @@ def quantized_decomposed_quantize_per_channel(
 
 
 def _assert_async(cond, msg):
+    # Skip the assert on backends that do not implement device_assert_async
+    # in their kernel codegen (e.g. Halide inherits a NotImplementedError stub).
+    # Backends declare runtime-assert support via
+    # BackendFeature.RUNTIME_DEVICE_ASSERT on their scheduling class.
+    if not V.graph.has_feature(cond.get_device(), BackendFeature.RUNTIME_DEVICE_ASSERT):
+        return None
     cond.realize()
     cond = to_dtype(cond, torch.bool)
 

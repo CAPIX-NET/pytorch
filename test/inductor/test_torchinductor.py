@@ -1042,6 +1042,16 @@ def xfail_if_mps(fn):
     return wrapper
 
 
+def skip_if_mps(fn):
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        if is_mps_backend(self.device):
+            raise unittest.SkipTest("mps not supported")
+        return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
 # Just an alias to track failures due to the missing eager ops
 xfail_if_mps_unimplemented = xfail_if_mps
 
@@ -3779,8 +3789,6 @@ class CommonTemplate:
             (torch.arange(100).view(4, 5, 5) % 8,),
             check_lowp=False,
         )
-
-    test_one_hot._expected_failure_halide = True
 
     def test_div1(self):
         def fn(a, b):
@@ -15737,6 +15745,41 @@ def forward(self, arg0_1: "Sym(s77)", arg1_1: "Sym(s27)", arg2_1: "Sym(s53)", ar
 
         with self.assertRaises(RuntimeError):
             torch.compile(fn)(x, source)
+
+    # This parity check is CPU-only on the default backend. On CUDA an
+    # out-of-range index fires a device-side assert that poisons the context
+    # (uncatchable in-process). The triton-cpu and pallas backends lower the
+    # runtime assert to a hard process abort rather than a catchable
+    # RuntimeError, and Halide skips the assert at lowering. MPS does not
+    # currently satisfy the runtime-assert behavior exercised by this test,
+    # so it is skipped on MPS. The test is skipped on all five.
+    @skipCUDAIf(True, "device-side assert poisons CUDA context; see #185885")
+    @skip_if_triton_cpu
+    @skip_if_pallas
+    @skip_if_halide
+    @skip_if_mps
+    def test_index_add_out_of_bounds(self):
+        # https://github.com/pytorch/pytorch/issues/185885
+        # Eager index_add bounds-checks the index; the inductor decomp routes
+        # through index_put (advanced-indexing semantics) which silently
+        # accepts out-of-range/negative indices. Compiled must match eager
+        # and raise instead of returning a tensor.
+        def fn(x, index, source):
+            return torch.index_add(x, 0, index, source)
+
+        x = torch.zeros(4, 3, device=self.device)
+        valid = torch.tensor([0, 2], device=self.device)
+        source = torch.ones(valid.size(0), 3, device=self.device)
+        compiled_fn = torch.compile(fn, fullgraph=True)
+        self.assertEqual(compiled_fn(x, valid, source), fn(x, valid, source))
+
+        for bad in (-1, 4, 5):
+            indices = torch.tensor([0, bad], device=self.device)
+            bad_source = torch.ones(indices.size(0), 3, device=self.device)
+            with self.assertRaises(RuntimeError):
+                fn(x, indices, bad_source)
+            with self.assertRaisesRegex(RuntimeError, "out of bounds"):
+                compiled_fn(x, indices, bad_source)
 
     @skip_if_gpu_halide  # cuda error
     def test_mutations_loop_fusion(self):
