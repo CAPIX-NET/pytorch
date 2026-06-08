@@ -1387,6 +1387,17 @@ class GraphLowering(torch.fx.Interpreter):
                     get_decomp_fn=self.get_decomp_fn,
                     override_decomp=True,
                 )
+            elif (
+                config.fallback_batch_norm
+                and target in torch._inductor.decomposition.extra_batch_norm_decomps
+            ):
+                # Honor fallback_batch_norm even when implicit_fallbacks is off.
+                make_fallback(
+                    target,
+                    warn=False,
+                    get_decomp_fn=self.get_decomp_fn,
+                    override_decomp=True,
+                )
             elif config.implicit_fallbacks:
                 error = (
                     MissingOperatorWithDecomp

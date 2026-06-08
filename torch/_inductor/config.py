@@ -893,6 +893,11 @@ align_random_eager = False
 # fallback embedding_bag_byte_unpack to eager
 fallback_embedding_bag_byte_unpack = False
 
+# Skip BN decomposition; fall back to the registered ATen kernel. Costs BN
+# fusion. Use when Triton's fused var_mean reduction order drifts enough
+# from eager's to fail tight accuracy bounds.
+fallback_batch_norm = False
+
 # automatically create fallbacks when encountering an unhandled op
 implicit_fallbacks = True
 assume_unaligned_fallback_output = (

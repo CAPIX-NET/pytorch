@@ -109,6 +109,14 @@ inductor_decompositions = get_decompositions(
 )
 decompositions = {**core_aten_decompositions(), **inductor_decompositions}
 
+# Every BN overload in the active decomp table. Filter is name-based so it
+# catches overloads added via other paths (e.g. extra_random_decomps).
+extra_batch_norm_decomps = {
+    k: v
+    for k, v in decompositions.items()
+    if "batch_norm" in (k.name() if hasattr(k, "name") else str(k))
+}
+
 # Remove unwanted decompositions included via the core ATen decompositions from
 # the Inductor decomp table.
 decomps_to_exclude: list[torch._ops.OpOverload | torch._ops.OpOverloadPacket] = [
@@ -972,12 +980,22 @@ def fast_random_decomps() -> dict[Any, Callable[..., Any]]:
 def select_decomp_table() -> dict[Any, Callable[..., Any]]:
     """decomps can change based on config"""
     if config.fallback_random:
-        return decompositions
-    if config.fallback_embedding_bag_byte_unpack:
+        result = decompositions
+    elif config.fallback_embedding_bag_byte_unpack:
         # remove q_embedding_bag_byte_unpack_decomp from decompositions
         decompositions.pop(torch.ops.quantized.embedding_bag_byte_unpack.default, None)
-        return decompositions
-    result = fast_random_decomps()
+        result = decompositions
+    else:
+        result = fast_random_decomps()
+    if config.fallback_batch_norm:
+        # Strip every BN entry by name from the returned table only. Do NOT
+        # mutate `decompositions` -- the patch needs to be reversible across
+        # @config.patch entry/exit.
+        result = {
+            k: v
+            for k, v in result.items()
+            if "batch_norm" not in (k.name() if hasattr(k, "name") else str(k))
+        }
     return result
 
 
