@@ -18,7 +18,12 @@ from torch._dynamo.testing import (
     rand_strided,
 )
 from torch._functorch.aot_autograd import _aot_export_function, create_functional_call
-from torch._guards import CompileContext, StorageOverlap, TracingContext
+from torch._guards import (
+    CompileContext,
+    StorageOverlap,
+    StorageOverlapPair,
+    TracingContext,
+)
 from torch._subclasses.fake_tensor import FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
 from torch.profiler import profile
@@ -1645,6 +1650,75 @@ SeqNr|OrigAten|SrcFn|FwdSrcFn
             return input[:10], torch.arange(20)[5:15]
 
         self._test_no_storage_overlap_guards(f, non_overlapping_args)
+
+    def test_input_mutation_storage_overlap_recompiles(self):
+        def f(x, y):
+            x.mul_(2)
+            return x + y
+
+        for dynamic in (False, True):
+            for first_call in ("different_storage", "same_storage_no_overlap"):
+                with self.subTest(dynamic=dynamic, first_call=first_call):
+                    torch._dynamo.reset()
+                    compiler = CompileCounterWithBackend("aot_eager")
+                    opt_f = torch.compile(f, backend=compiler, dynamic=dynamic)
+
+                    # First call compiles under the assumption that the
+                    # mutated input does not overlap any other input.
+                    if first_call == "different_storage":
+                        opt_f(torch.ones(4), torch.ones(4))
+                    else:
+                        base = torch.ones(8)
+                        opt_f(base[:4], base[4:8])
+
+                    base = torch.ones(8)
+                    opt_out = opt_f(base[:4], base[2:6])
+
+                    base_ref = torch.ones(8)
+                    ref_out = f(base_ref[:4], base_ref[2:6])
+
+                    self.assertEqual(opt_out, ref_out)
+                    self.assertEqual(base, base_ref)
+                    self.assertEqual(compiler.frame_count, 2)
+
+    def test_input_mutation_storage_overlap_ignores_lifted_params(self):
+        class ManyParams(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleList(
+                    torch.nn.Linear(4, 4) for _ in range(10)
+                )
+
+            def forward(self, x, y):
+                x.add_(1)
+                out = x + y
+                for layer in self.layers:
+                    out = out + layer.weight.sum() * 0 + layer.bias.sum() * 0
+                return out
+
+        class Compiler:
+            def __init__(self):
+                self.counter = CompileCounterWithBackend("aot_eager")
+                self.guards = []
+
+            def __call__(self, *args, **kwargs):
+                self.guards = TracingContext.get().guards_context.aotautograd_guards
+                return self.counter(*args, **kwargs)
+
+        mod = ManyParams()
+        compiler = Compiler()
+        opt_mod = torch.compile(mod, backend=compiler)
+
+        opt_out = opt_mod(torch.ones(4), torch.ones(4))
+
+        ref_mod = copy.deepcopy(mod)
+        ref_out = ref_mod(torch.ones(4), torch.ones(4))
+        self.assertEqual(opt_out, ref_out)
+
+        pair_guards = [
+            guard for guard in compiler.guards if isinstance(guard, StorageOverlapPair)
+        ]
+        self.assertEqual(len(pair_guards), 1)
 
     def test_inputs_overlapping_with_mutation_stress(self):
         # Stress test for StorageOverlap guard.
