@@ -51,7 +51,6 @@ from .autotune_cache import AutotuneCache
 from .benchmarking import benchmarker
 from .coordinate_descent_tuner import CoordescTuner
 from .hints import (
-    _NUM_THREADS_PER_WARP,
     AutotuneHint,
     DeviceProperties,
     HeuristicType,
@@ -197,6 +196,13 @@ def autotune_hints_to_configs(
     configs: list[Config] = []
     for hint in hints:
         if hint == AutotuneHint.ONE_ELEMENT_PER_THREAD:
+            if device_props.warp_size is None:
+                log.debug(
+                    "Skipping %s autotune hint because device %s does not report warp_size",
+                    AutotuneHint.ONE_ELEMENT_PER_THREAD,
+                    device_props.type,
+                )
+                continue
             if len(size_hints) == 1:
                 xyz_options = ((block_size // 4, None, None),)
             elif len(size_hints) == 2:
@@ -211,9 +217,8 @@ def autotune_hints_to_configs(
                 triton_config(
                     size_hints,
                     *xyz,
-                    num_elements_per_warp=(
-                        device_props.warp_size if device_props.warp_size else 32
-                    ),
+                    num_elements_per_warp=device_props.warp_size,
+                    device_props=device_props,
                 )
                 for xyz in xyz_options
             )
@@ -713,6 +718,7 @@ class CachingAutotuner(KernelInterface):
             and bool(device_prop.major)
             and (device_prop.major >= 8 or torch.version.hip)
             and device_prop.regs_per_multiprocessor is not None
+            and device_prop.warp_size is not None
         )
 
     def _iter_rblock_scale_candidates(self):
@@ -726,8 +732,9 @@ class CachingAutotuner(KernelInterface):
         assert device_prop.regs_per_multiprocessor
         assert device_prop.max_threads_per_multi_processor
         assert device_prop.multi_processor_count
+        assert device_prop.warp_size is not None
         seen_config_hashes: OrderedSet[Hashable] | None = None
-        warp_size = device_prop.warp_size or 32
+        warp_size = device_prop.warp_size
         for result in self.compile_results:
             triton_config = result.config
             compiled_binary = result.kernel
@@ -766,14 +773,14 @@ class CachingAutotuner(KernelInterface):
             nreg_per_warp = nreg * warp_size
             nreg_per_block = nreg_per_warp * triton_config.num_warps
 
-            # Previously we set max_blocks_per_sm to 'max_threads_per_multi_processo / (32 * num_warps)'
+            # Previously we set max_blocks_per_sm to 'max_threads_per_multi_processor / (warp_size * num_warps)'
             # The formula below is a tighter upper bound since we have the assumption that
             #   nreg > device_prop.regs_per_multiprocessor // device_prop.max_threads_per_multi_processor
             # due to the if condition above and:
             #   regs_per_multiprocessor / nreg_per_block
-            #   = regs_per_multiprocessor / (nreg * 32 * num_warps)
-            #   < regs_per_multiprocessor / ((regs_per_multiprocessor / max_threads_per_multi_processor) * 32 * num_warps)
-            #   = max_threads_per_multi_processor / (32 * num_warps)
+            #   = regs_per_multiprocessor / (nreg * warp_size * num_warps)
+            #   < regs_per_multiprocessor / ((regs_per_multiprocessor / max_threads_per_multi_processor) * warp_size * num_warps)
+            #   = max_threads_per_multi_processor / (warp_size * num_warps)
             # Using a tighter upper bound can reveal more optimization opportunities.
             max_blocks_per_sm = max(
                 device_prop.regs_per_multiprocessor // nreg_per_block, 1
@@ -1141,10 +1148,14 @@ class CachingAutotuner(KernelInterface):
         else:
             arch = compile_meta["cc"]
 
+        warp_size = self.device_props.warp_size
+        if warp_size is None:
+            warp_size = cc_warp_size(compile_meta["cc"])
+
         target = GPUTarget(
             compile_meta["device_type"],
             arch,
-            cc_warp_size(compile_meta["cc"]),
+            warp_size,
         )
 
         options = self._create_compile_options(cfg, compile_meta)
@@ -3271,10 +3282,14 @@ def _enforce_reduction_config_block_minimums(
     return configs
 
 
-def _num_warps(num_warps, max_num_warps=8, min_num_warps=2, register_intensive=False):
-    # On AMD GPU each warp has 64 lanes which is double the size on NV GPU,
-    # therefore using half the number of warps here correspondingly.
-    if torch.version.hip:
+def _num_warps(
+    num_warps,
+    max_num_warps=8,
+    min_num_warps=2,
+    register_intensive=False,
+    device_props: DeviceProperties | None = None,
+):
+    if device_props is not None and device_props.warp_size_or_default() == 64:
         max_num_warps = (max_num_warps + 1) // 2
         min_num_warps = (min_num_warps + 1) // 2
     # persistent reduction is register intensive
@@ -3283,13 +3298,16 @@ def _num_warps(num_warps, max_num_warps=8, min_num_warps=2, register_intensive=F
     return next_power_of_2(min(max(num_warps, min_num_warps), max_num_warps))
 
 
-def _check_max_grid_x(size_hints, x, num_warps):
+def _check_max_grid_x(
+    size_hints,
+    x,
+    num_warps,
+    device_props: DeviceProperties,
+):
     # Check if maxGridSize is exceeded - if so then must scale XBLOCK further
     max_grid_x = 2147483647
     max_block_x = TRITON_MAX_BLOCK["X"]
-    warp_size = (
-        64 if torch.version.hip else 32
-    )  # TODO: query warp size once #129663 is merged
+    warp_size = device_props.warp_size_or_default()
     num_blocks = (size_hints["x"] + x - 1) // x
 
     if torch.version.hip:
@@ -3326,6 +3344,8 @@ def triton_config(
     matrix_instr=None,
     waves_per_eu=None,
     kpack=None,
+    *,
+    device_props: DeviceProperties,
 ) -> Config:
     """
     Construct a pointwise triton config with some adjustment heuristics
@@ -3385,7 +3405,9 @@ def triton_config(
     # Calculate num_warps if they are not hard passed to config
     if num_warps is None:
         num_warps = _num_warps(
-            conditional_product(x, y, z) // num_elements_per_warp, min_num_warps=1
+            conditional_product(x, y, z) // num_elements_per_warp,
+            min_num_warps=1,
+            device_props=device_props,
         )
     # we are going to arrive at 2 warps only if bs was too small due to
     # numel being too small. However to workaround some ptx bugs we still
@@ -3398,15 +3420,16 @@ def triton_config(
     xnumel = size_hints["x"]
     ynumel = size_hints.get("y")
     znumel = size_hints.get("z")
+    warp_size = device_props.warp_size_or_default()
 
     # Increase x to satisfy min_elem_per_thread requirements.
     block_size = max(
         conditional_product(x, y, z),
-        min_elem_per_thread * _NUM_THREADS_PER_WARP * num_warps,
+        min_elem_per_thread * warp_size * num_warps,
     )
     x *= math.ceil(block_size / conditional_product(x, y, z))
 
-    x, _num_blocks = _check_max_grid_x(size_hints, x, num_warps)
+    x, _num_blocks = _check_max_grid_x(size_hints, x, num_warps, device_props)
     x = min(x, size_hints["x"])
 
     cfg = {"XBLOCK": x}
@@ -3478,6 +3501,8 @@ def triton_config_reduction(
     dynamic_scale_rblock=True,
     reduction_hint=None,
     min_num_warps=None,
+    *,
+    device_props: DeviceProperties,
 ) -> Config:
     """
     Construct a reduction triton config with some adjustment heuristics
@@ -3513,15 +3538,17 @@ def triton_config_reduction(
 
     max_num_warps = 16 if r <= 8192 else 32
     if min_num_warps is not None:
-        _num_warps_func = functools.partial(_num_warps, min_num_warps=min_num_warps)
+        _num_warps_func = functools.partial(
+            _num_warps, min_num_warps=min_num_warps, device_props=device_props
+        )
     else:
-        _num_warps_func = _num_warps
+        _num_warps_func = functools.partial(_num_warps, device_props=device_props)
 
     num_warps = _num_warps_func(
         num_warps, max_num_warps=max_num_warps, register_intensive=register_intensive
     )
 
-    x, _num_blocks = _check_max_grid_x(size_hints, x, num_warps)
+    x, _num_blocks = _check_max_grid_x(size_hints, x, num_warps, device_props)
 
     for prefix in sorted(rnumels):
         while total_numel() > target:
@@ -3784,6 +3811,8 @@ def triton_config_tiled_reduction(
     num_stages=1,
     register_intensive=False,
     waves_per_eu=None,
+    *,
+    device_props: DeviceProperties,
 ):
     """
     Construct a tile reduction triton config with some adjustment
@@ -3814,9 +3843,14 @@ def triton_config_tiled_reduction(
         y *= 2
 
     cfg = _get_config({"x": x, "y": y, **rnumels})
-    num_warps = _num_warps(total_numel() // 256, min_num_warps=1)
     num_warps = _num_warps(
-        num_warps, max_num_warps=16, register_intensive=register_intensive
+        total_numel() // 256, min_num_warps=1, device_props=device_props
+    )
+    num_warps = _num_warps(
+        num_warps,
+        max_num_warps=16,
+        register_intensive=register_intensive,
+        device_props=device_props,
     )
     check_config(cfg, xnumel=size_hints["x"], ynumel=size_hints["y"])
     check_max_block(cfg)
@@ -3919,7 +3953,9 @@ def pointwise(
     )
 
     triton_config_with_settings = functools.partial(
-        triton_config, min_elem_per_thread=min_elem_per_thread
+        triton_config,
+        min_elem_per_thread=min_elem_per_thread,
+        device_props=triton_meta["device"],
     )
 
     configs = None
@@ -4137,6 +4173,7 @@ def _reduction_configs(
     num_dynamic=0,
 ) -> list[Config]:
     reduction_hint = inductor_meta.get("reduction_hint")
+    device_props = triton_meta["device"]
 
     # Convert reductions to 1D, to simplify heuristics.
     rnumel = get_total_reduction_numel(size_hints)
@@ -4205,6 +4242,7 @@ def _reduction_configs(
                 num_stages=num_stages,
                 register_intensive=register_intensive,
                 waves_per_eu=waves_per_eu,
+                device_props=device_props,
             )
         else:
             # For other cases, use the original function
@@ -4218,6 +4256,7 @@ def _reduction_configs(
                 waves_per_eu=waves_per_eu,
                 dynamic_scale_rblock=dynamic_scale_rblock,
                 reduction_hint=reduction_hint,
+                device_props=device_props,
             )
 
     def outer_config_opt():
@@ -4416,6 +4455,8 @@ def adapt_config_for_tiling(
     register_intensive=False,
     persistent_reduction=False,
     waves_per_eu=None,
+    *,
+    device_props: DeviceProperties,
 ) -> Config:
     """
     Create an adapted configuration based on tiling scores,
@@ -4435,6 +4476,7 @@ def adapt_config_for_tiling(
         num_stages=num_stages,
         register_intensive=register_intensive,
         waves_per_eu=waves_per_eu,
+        device_props=device_props,
     )
 
 
@@ -4704,6 +4746,7 @@ def _persistent_reduction_configs(
     max_autotune_enabled = inductor_meta.get("max_autotune") or inductor_meta.get(
         "max_autotune_pointwise"
     )
+    device_props = triton_meta["device"]
 
     if torch.version.hip:
         xblock_vals = [1, 4, 8, 16, 32, 64, 128, 256]
@@ -4718,6 +4761,7 @@ def _persistent_reduction_configs(
                 rnumel,
                 register_intensive=True,
                 reduction_hint=reduction_hint,
+                device_props=device_props,
             )
             for xblock in xblock_vals
             if xblock == 1
@@ -4740,6 +4784,7 @@ def _persistent_reduction_configs(
                     block_sizes["x"],
                     block_sizes["y"],
                     rnumel,
+                    device_props=device_props,
                 )
             )
 
@@ -4748,6 +4793,7 @@ def _persistent_reduction_configs(
             size_hints,
             2 * (256 // rnumel) if rnumel <= 256 else 1,
             rnumel,
+            device_props=device_props,
         )
     ]
 
@@ -4783,6 +4829,7 @@ def _persistent_reduction_configs(
                         num_warps=num_warps,
                         min_num_warps=min_num_warps,
                         reduction_hint=reduction_hint,
+                        device_props=device_props,
                     )
                 ]
 
