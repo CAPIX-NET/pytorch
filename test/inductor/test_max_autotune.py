@@ -21,6 +21,7 @@ import torch
 import torch._inductor.async_compile
 from torch import multiprocessing as mp, nn
 from torch._dynamo import reset
+from torch._dynamo.device_interface import get_interface_for_device
 from torch._dynamo.exc import BackendCompilerFailed
 from torch._dynamo.testing import rand_strided, reset_rng_state
 from torch._dynamo.utils import counters, same
@@ -31,10 +32,12 @@ from torch._inductor.autotune_process import (
     AutotuneProcessPool,
     CUDA_VISIBLE_DEVICES,
     ExternKernelBenchmarkRequest,
+    get_visible_devices_env_var,
     TritonBenchmarkRequest,
     TuningProcess,
     TuningProcessPool,
     use_pipelined_autotuning,
+
 )
 from torch._inductor.codegen.common import WorkspaceArg
 from torch._inductor.graph import GraphLowering
@@ -4245,6 +4248,7 @@ class TestTuningProcess(TestCase):
             p.shutdown()
 
 
+@instantiate_parametrized_tests
 class TestTuningProcessPool(TestCase):
     # Use only one device/subprocess so we test the process restarts
     # and is usable after a crash.
@@ -4295,20 +4299,22 @@ class TestTuningProcessPool(TestCase):
 
         tuning_pool.shutdown()
 
-    @skipIfXpu(msg="XPU not support VISIBLE_DEVICES")
     @config.patch({"autotune_multi_device": True})
     def test_tuning_pool_multiple_devices(self):
-        # Adapt the test to the available devices (and whether CUDA_VISIBLE_DEVICES
+        # Adapt the test to the available devices (and whether the backend-specific
+        # visible devices env var
         # is already set in the environment); use a subset of the available devices
         # to ensure only the subset are visible to the sub-processes.
-        if CUDA_VISIBLE_DEVICES in os.environ:
-            visible_devices = os.environ[CUDA_VISIBLE_DEVICES].split(",")
+        visible_devices_env_var = get_visible_devices_env_var(GPU_TYPE)
+        if visible_devices_env_var in os.environ:
+            visible_devices = os.environ[visible_devices_env_var].split(",")
         else:
-            visible_devices = [str(d) for d in range(torch.cuda.device_count())]
+            device_interface = get_interface_for_device(GPU_TYPE)
+            visible_devices = [str(d) for d in range(device_interface.device_count())]
 
-        cuda_visible_devices = ",".join(visible_devices[-2:])
+        selected_visible_devices = ",".join(visible_devices[-2:])
         with unittest.mock.patch.dict(
-            os.environ, {CUDA_VISIBLE_DEVICES: cuda_visible_devices}
+            os.environ, {visible_devices_env_var: selected_visible_devices}
         ):
             tuning_pool = TuningProcessPool()
 
@@ -4320,6 +4326,30 @@ class TestTuningProcessPool(TestCase):
         self.assertEqual(timings[choice2], choice2.bmreq.result)
 
         tuning_pool.shutdown()
+
+    def test_get_visible_devices_env_var(self):
+        self.assertEqual(get_visible_devices_env_var("cuda"), "CUDA_VISIBLE_DEVICES")
+        self.assertEqual(get_visible_devices_env_var("xpu"), "ZE_AFFINITY_MASK")
+
+    @config.patch({"autotune_multi_device": True})
+    @parametrize("device_type", ["cuda", "xpu"])
+    def test_get_device_list_with_affinity_mask(self, device_type):
+        env_var_map = {"cuda": "CUDA_VISIBLE_DEVICES", "xpu": "ZE_AFFINITY_MASK"}
+        env_var = env_var_map[device_type]
+        env_value = "1,3"
+
+        with (
+            mock.patch(
+                "torch._inductor.autotune_process.get_gpu_type",
+                return_value=device_type,
+            ),
+            mock.patch(
+                "torch._inductor.autotune_process.get_interface_for_device"
+            ) as get_interface_mock,
+            unittest.mock.patch.dict(os.environ, {env_var: env_value}, clear=False),
+        ):
+            get_interface_mock.return_value.device_count.return_value = 4
+            self.assertEqual(TuningProcessPool.get_device_list(), [1, 3])
 
     def test_add_feedback_saver(self):
         """Test that add_feedback_saver correctly adds feedback functions."""
