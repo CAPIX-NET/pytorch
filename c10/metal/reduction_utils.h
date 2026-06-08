@@ -1,5 +1,6 @@
 #pragma once
 
+#include <c10/metal/reduction_type.h>
 #include <c10/metal/utils.h>
 #include <metal_compute>
 
@@ -412,6 +413,23 @@ IDX_T threadgroup_argmin(
   }
   ::metal::threadgroup_barrier(::metal::mem_flags::mem_threadgroup);
   return idx_data[0];
+}
+
+template <typename T>
+constexpr inline T get_initial_value(ReductionType reduction_type) {
+  switch (reduction_type) {
+    case ReductionType::SUM:
+    case ReductionType::MEAN:
+      return T(0);
+    case ReductionType::MAX:
+      return T(-INFINITY);
+    case ReductionType::MIN:
+      return T(INFINITY);
+    case ReductionType::PROD:
+      return T(1);
+    default:
+      return T(0);
+  }
 }
 
 } // namespace metal
